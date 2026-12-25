@@ -64,17 +64,21 @@ tr:hover{background:#f0f7f0}
 .cal-head{font-weight:bold;color:#1B5E20;padding:4px}
 @media print{.sidebar,.toolbar,.btn,.no-print,.tabs{display:none!important}.content{padding:0}body{background:#fff}}
 </style>
+
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
 </head>
 <body>
 <div id="loginPage">
 <div class="login-card">
 <div class="icon">🕌</div>
 <h1>দাখিল মাদ্রাসা<br>ম্যানেজমেন্ট সিস্টেম</h1>
-<div class="sub">সম্পূর্ণ অফলাইন সফটওয়্যার</div>
-<input type="text" id="loginUser" value="admin" placeholder="ইউজারনেম">
-<input type="password" id="loginPass" value="admin123" placeholder="পাসওয়ার্ড">
+<div class="sub">ক্লাউড সিঙ্ক · সব ডিভাইসে একই ডাটা</div>
+<label style="display:block;text-align:left;font-size:13px;margin:8px 0 4px;color:#555">প্রতিষ্ঠান PIN / কোড</label>
+<input type="text" id="loginPin" placeholder="যেমন: 552211" style="letter-spacing:2px;font-size:18px;text-align:center" autocomplete="off">
 <button onclick="doLogin()">লগইন করুন</button>
-<p style="margin-top:10px;color:#999;font-size:12px">ডিফল্ট: admin / admin123</p>
+<p style="margin-top:12px;color:#666;font-size:12px;line-height:1.5">একই PIN দিয়ে যেকোনো মোবাইল/কম্পিউটার থেকে<br>লগইন করলেই সব ডাটা দেখা যাবে</p>
+<p style="margin-top:8px;color:#999;font-size:11px">অফলাইন মোড: PIN হিসেবে offline লিখুন</p>
 </div>
 </div>
 <div id="mainPage" class="hidden">
@@ -110,6 +114,19 @@ tr:hover{background:#f0f7f0}
 <script>
 
 // ========== STORAGE ==========
+/* ============================================================
+   FIREBASE কনফিগ — একবার এখানে বসান, তারপর GitHub-এ আপলোড করুন
+   Firebase Console → Project Settings → Your apps → Config
+   ============================================================ */
+window.MADRASA_FIREBASE = {
+  apiKey: "AIzaSyDWy-GUCZRcexJ-_iPcT_uyc6IAvjmkTY4",
+  authDomain: "madrasah-manager-9dc79.firebaseapp.com",
+  projectId: "madrasah-manager-9dc79",
+  storageBucket: "madrasah-manager-9dc79.firebasestorage.app",
+  messagingSenderId: "654314219405",
+  appId: "1:654314219405:web:112e7bd03acc7e8e1bffc4"
+};
+
 function getCurrentInstId(){
   let id=localStorage.getItem('m3_currentInst');
   if(id)return id;
@@ -144,10 +161,208 @@ function L(k,d){
   }catch(e){return d}
 }
 function S(k,v){
-  if(GLOBAL_KEYS[k]){localStorage.setItem('m3_'+k,JSON.stringify(v));return}
+  if(GLOBAL_KEYS[k]){localStorage.setItem('m3_'+k,JSON.stringify(v));scheduleCloudSync(k);return}
   const id=getCurrentInstId();
   localStorage.setItem('m3_i'+id+'_'+k,JSON.stringify(v));
+  scheduleCloudSync(k);
 }
+
+// ========== FIREBASE CLOUD SYNC ==========
+const CLOUD_DATA_KEYS=['students','teachers','staff','attendance','tAttendance','fees','exams','marks','routines','examRoutines','seatplans','notices','tracking','buildings','rooms','feeTypes','classes','subjects','settings','skills','institutes'];
+let _fbApp=null,_fbDb=null,_syncTimer=null,_cloudReady=false,_syncing=false;
+
+function getSessionPin(){
+  return (sessionStorage.getItem('m3_pin')||localStorage.getItem('m3_lastPin')||'').trim();
+}
+function setSessionPin(pin){
+  pin=String(pin||'').trim();
+  sessionStorage.setItem('m3_pin',pin);
+  if(pin)localStorage.setItem('m3_lastPin',pin);
+}
+function getBakedFirebase(){
+  const b=window.MADRASA_FIREBASE||{};
+  return {
+    apiKey:(b.apiKey||'').trim(),
+    authDomain:(b.authDomain||'').trim(),
+    projectId:(b.projectId||'').trim(),
+    storageBucket:(b.storageBucket||'').trim(),
+    messagingSenderId:(b.messagingSenderId||'').trim(),
+    appId:(b.appId||'').trim()
+  };
+}
+function isFirebaseConfigured(){
+  const b=getBakedFirebase();
+  return !!(b.apiKey&&b.projectId);
+}
+function getCloudCfg(){
+  const b=getBakedFirebase();
+  const pin=getSessionPin();
+  if(!b.apiKey||!b.projectId||!pin||pin.toLowerCase()==='offline')return null;
+  return {
+    enabled:true,
+    syncCode:pin,
+    apiKey:b.apiKey,
+    projectId:b.projectId,
+    authDomain:b.authDomain||(b.projectId+'.firebaseapp.com'),
+    storageBucket:b.storageBucket||(b.projectId+'.appspot.com'),
+    messagingSenderId:b.messagingSenderId||'',
+    appId:b.appId||''
+  };
+}
+function setCloudCfg(cfg){}
+function isCloudEnabled(){
+  return !!getCloudCfg();
+}
+function initFirebase(){
+  _cloudReady=false;_fbApp=null;_fbDb=null;
+  const c=getCloudCfg();
+  if(!c||!c.apiKey||!c.projectId)return false;
+  try{
+    if(typeof firebase==='undefined'){console.error('Firebase SDK missing');return false}
+    if(firebase.apps&&firebase.apps.length){
+      _fbApp=firebase.apps[0];
+    }else{
+      _fbApp=firebase.initializeApp({
+        apiKey:c.apiKey,
+        authDomain:c.authDomain,
+        projectId:c.projectId,
+        storageBucket:c.storageBucket,
+        messagingSenderId:c.messagingSenderId,
+        appId:c.appId
+      });
+    }
+    _fbDb=firebase.firestore();
+    _cloudReady=true;
+    return true;
+  }catch(e){
+    console.error('Firebase init error',e);
+    _cloudReady=false;
+    return false;
+  }
+}
+
+function cloudDocPath(key){
+  const c=getCloudCfg();
+  const code=(c&&c.syncCode?String(c.syncCode):'default').replace(/[^a-zA-Z0-9_-]/g,'_').slice(0,60)||'default';
+  const inst=getCurrentInstId();
+  return {code,inst,key};
+}
+async function cloudUploadKey(key,value){
+  if(!_cloudReady&&!initFirebase())return false;
+  if(!_fbDb)return false;
+  const {code,inst}=cloudDocPath(key);
+  const isGlobal=!!GLOBAL_KEYS[key];
+  const docId=isGlobal?('g_'+key):('i'+inst+'_'+key);
+  try{
+    await _fbDb.collection('madrasa_sync').doc(code).collection('data').doc(docId).set({
+      key:key,
+      inst:isGlobal?null:inst,
+      value:value,
+      updatedAt:firebase.firestore.FieldValue.serverTimestamp()
+    });
+    return true;
+  }catch(e){
+    console.error('cloud upload',key,e);
+    return false;
+  }
+}
+async function cloudUploadAll(){
+  if(!_cloudReady&&!initFirebase())return {ok:false,msg:'Firebase কনফিগ নেই'};
+  const c=getCloudCfg();
+  if(!c.syncCode)return {ok:false,msg:'সিঙ্ক কোড দিন'};
+  _syncing=true;
+  updateCloudStatus('আপলোড হচ্ছে...');
+  let ok=0,fail=0;
+  try{
+    // institutes global
+    const insts=JSON.parse(localStorage.getItem('m3_institutes')||'[]');
+    if(await cloudUploadKey('institutes',insts))ok++;else fail++;
+    for(const k of CLOUD_DATA_KEYS){
+      if(k==='institutes')continue;
+      const val=L(k,null);
+      if(val===null)continue;
+      if(await cloudUploadKey(k,val))ok++;else fail++;
+    }
+    localStorage.setItem('m3_lastCloudSync',new Date().toISOString());
+    updateCloudStatus('সিঙ্ক OK · '+ok+' আইটেম');
+    return {ok:true,msg:ok+' টি ডাটা ক্লাউডে সেভ হয়েছে'+(fail?' ('+fail+' ব্যর্থ)':'')};
+  }catch(e){
+    updateCloudStatus('সিঙ্ক ব্যর্থ');
+    return {ok:false,msg:String(e.message||e)};
+  }finally{_syncing=false}
+}
+async function cloudDownloadAll(){
+  if(!_cloudReady&&!initFirebase())return {ok:false,msg:'Firebase কনফিগ নেই'};
+  const c=getCloudCfg();
+  if(!c.syncCode)return {ok:false,msg:'সিঙ্ক কোড দিন'};
+  _syncing=true;
+  updateCloudStatus('ডাউনলোড হচ্ছে...');
+  try{
+    const {code}=cloudDocPath('x');
+    const snap=await _fbDb.collection('madrasa_sync').doc(code).collection('data').get();
+    if(snap.empty){
+      updateCloudStatus('ক্লাউডে ডাটা নেই');
+      return {ok:false,msg:'এই সিঙ্ক কোডে এখনো কোনো ডাটা নেই। আগে «ক্লাউডে আপলোড» করুন।'};
+    }
+    let n=0;
+    snap.forEach(doc=>{
+      const d=doc.data();
+      if(!d||d.key===undefined)return;
+      const key=d.key;
+      const val=d.value;
+      if(key==='institutes'){
+        localStorage.setItem('m3_institutes',JSON.stringify(val||[]));
+      }else if(GLOBAL_KEYS[key]){
+        localStorage.setItem('m3_'+key,JSON.stringify(val));
+      }else{
+        const inst=d.inst||getCurrentInstId();
+        localStorage.setItem('m3_i'+inst+'_'+key,JSON.stringify(val));
+      }
+      n++;
+    });
+    localStorage.setItem('m3_lastCloudSync',new Date().toISOString());
+    updateCloudStatus('ডাউনলোড OK · '+n+' আইটেম');
+    updateInstHeader();
+    return {ok:true,msg:n+' টি ডাটা ক্লাউড থেকে লোড হয়েছে'};
+  }catch(e){
+    updateCloudStatus('ডাউনলোড ব্যর্থ');
+    return {ok:false,msg:String(e.message||e)};
+  }finally{_syncing=false}
+}
+function scheduleCloudSync(key){
+  if(!isCloudEnabled())return;
+  if(_syncTimer)clearTimeout(_syncTimer);
+  _syncTimer=setTimeout(async()=>{
+    if(!_cloudReady)initFirebase();
+    // upload changed key + institutes
+    try{
+      if(key==='institutes'||GLOBAL_KEYS[key]){
+        await cloudUploadKey('institutes',JSON.parse(localStorage.getItem('m3_institutes')||'[]'));
+      }
+      if(key&&key!=='institutes'){
+        await cloudUploadKey(key,L(key,null));
+      }
+      localStorage.setItem('m3_lastCloudSync',new Date().toISOString());
+      updateCloudStatus('অটো-সিঙ্ক হয়েছে');
+    }catch(e){console.error(e)}
+  },1200);
+}
+function updateCloudStatus(msg){
+  const el=document.getElementById('cloudStatus');
+  if(el)el.textContent=msg||'';
+  const el2=document.getElementById('cloudStatusBar');
+  if(el2){
+    const c=getCloudCfg();
+    const last=localStorage.getItem('m3_lastCloudSync');
+    const lastStr=last?new Date(last).toLocaleString('bn-BD'):'কখনো হয়নি';
+    el2.innerHTML=isCloudEnabled()
+      ?('☁️ ক্লাউড চালু · কোড: <b>'+(c.syncCode||'')+'</b> · শেষ সিঙ্ক: '+lastStr+(msg?' · '+msg:''))
+      :'☁️ ক্লাউড বন্ধ (নিরাপত্তা মেনু থেকে চালু করুন)';
+  }
+}
+// Hook original S to also sync
+const _S_orig=typeof S==='function'?S:null;
+
 function initInstituteData(instId){
   const p='m3_i'+instId+'_';
   const set=(k,v)=>{if(!localStorage.getItem(p+k))localStorage.setItem(p+k,JSON.stringify(v))};
@@ -167,7 +382,7 @@ if(!localStorage.getItem('m3_init_v4')){
     const oldSett=JSON.parse(localStorage.getItem('m3_settings')||'null');
     const def={id:1,name:(oldSett&&oldSett.instituteName)||'লোহানীপাড়া দাখিল মাদ্রাসা',nameEn:'Lohanipara Dakhil Madrasa',eiin:'',address:(oldSett&&oldSett.address)||'ডাকঘর: লোহানীপাড়া, উপজেলা: বদরগঞ্জ, জেলা: রংপুর',phone:(oldSett&&oldSett.phone)||'',session:(oldSett&&oldSett.session)||'২০২৫-২০২৬',logo:(oldSett&&oldSett.logo)||'',status:'active'};
     insts=[def];
-    localStorage.setItem('m3_institutes',JSON.stringify(insts));
+    localStorage.setItem('m3_institutes',JSON.stringify(insts));scheduleCloudSync('institutes');
     localStorage.setItem('m3_currentInst','1');
     // migrate old keys into institute 1
     const keys=['students','teachers','staff','attendance','tAttendance','fees','exams','marks','routines','examRoutines','seatplans','notices','tracking','buildings','rooms','feeTypes','classes','subjects','settings','skills'];
@@ -201,12 +416,63 @@ function getSett(){
 function v(id){const el=document.getElementById(id);return el?el.value.trim():''}
 function openModal(){document.getElementById('modalBg').classList.remove('hidden')}
 function closeModal(){document.getElementById('modalBg').classList.add('hidden');document.getElementById('modalContent').className='modal'}
-function doLogin(){if(v('loginUser')==='admin'&&document.getElementById('loginPass').value==='admin123'){document.getElementById('loginPage').classList.add('hidden');document.getElementById('mainPage').classList.remove('hidden');updateInstHeader();showPage('dashboard')}else alert('ইউজারনেম বা পাসওয়ার্ড ভুল!')}
+
+function saveCloudCfg(){alert('কনফিগ index.html ফাইলে থাকে');}
+
+async function doCloudUpload(){
+  if(!isFirebaseConfigured()){alert('Firebase কনফিগ নেই। index.html-এ MADRASA_FIREBASE বসান।');return}
+  if(!getSessionPin()||getSessionPin().toLowerCase()==='offline'){alert('ক্লাউড PIN দিয়ে লগইন করুন');return}
+  if(!initFirebase()){alert('Firebase সংযোগ ব্যর্থ');return}
+  const r=await cloudUploadAll();
+  alert(r.msg);
+}
+async function doCloudDownload(){
+  if(!isFirebaseConfigured()){alert('Firebase কনফিগ নেই');return}
+  if(!getSessionPin()||getSessionPin().toLowerCase()==='offline'){alert('ক্লাউড PIN দিয়ে লগইন করুন');return}
+  if(!initFirebase()){alert('Firebase সংযোগ ব্যর্থ');return}
+  const r=await cloudDownloadAll();
+  alert(r.msg);
+  if(r.ok){updateInstHeader();showPage('dashboard')}
+}
+
+function doLogin(){
+  const pinEl=document.getElementById('loginPin');
+  const pin=(pinEl?pinEl.value:'').trim();
+  if(!pin){alert('প্রতিষ্ঠান PIN লিখুন');return}
+  setSessionPin(pin);
+  const enterApp=()=>{
+    document.getElementById('loginPage').classList.add('hidden');
+    document.getElementById('mainPage').classList.remove('hidden');
+    updateInstHeader();
+    showPage('dashboard');
+    updateCloudStatus('');
+  };
+  if(pin.toLowerCase()==='offline'){enterApp();return}
+  if(!isFirebaseConfigured()){
+    alert('ক্লাউড এখনো সেট করা হয়নি। অ্যাডমিন index.html-এ MADRASA_FIREBASE কনফিগ বসিয়ে GitHub-এ আপলোড করুন। অফলাইনে ঢুকতে PIN: offline');
+    return;
+  }
+  const btn=document.querySelector('#loginPage button');
+  if(btn){btn.disabled=true;btn.textContent='ডাটা লোড হচ্ছে...'}
+  if(!initFirebase()){
+    if(btn){btn.disabled=false;btn.textContent='লগইন করুন'}
+    alert('Firebase সংযোগ ব্যর্থ। ইন্টারনেট চেক করুন।');
+    return;
+  }
+  cloudDownloadAll().then(r=>{
+    if(btn){btn.disabled=false;btn.textContent='লগইন করুন'}
+    enterApp();
+  }).catch(err=>{
+    if(btn){btn.disabled=false;btn.textContent='লগইন করুন'}
+    console.error(err);
+    if(confirm('ক্লাউড থেকে ডাটা আনা যায়নি। তবু লগইন করবেন?'))enterApp();
+  });
+}
 function doLogout(){document.getElementById('mainPage').classList.add('hidden');document.getElementById('loginPage').classList.remove('hidden')}
 function showPage(p){updateInstHeader();document.querySelectorAll('.sidebar button').forEach(b=>b.classList.remove('active'));const n=document.getElementById('nav-'+p);if(n)n.classList.add('active');
 const c=document.getElementById('content');
 const map={institutes:rInstitutes,dashboard:rDashboard,students:rStudents,teachers:rTeachers,attendance:rAttendance,results:rResults,examRoutine:rExamRoutine,classRoutine:rClassRoutine,liveRoutine:rLiveRoutine,fees:rFees,certificates:rCertificates,notices:rNotices,tracking:rTracking,registers:rRegisters,classes:rClasses,security:rSecurity};
-if(map[p])map[p](c)}
+if(map[p])map[p](c);if(p==='security')setTimeout(updateCloudStatus,50)}
 function banglaNum(n){const b=['০','১','২','৩','৪','৫','৬','৭','৮','৯'];return n.toString().split('').map(c=>b[+c]||c).join('')}
 function amountInWords(num){
   const ones=['','এক','দুই','তিন','চার','পাঁচ','ছয়','সাত','আট','নয়','দশ','এগারো','বারো','তেরো','চৌদ্দ','পনেরো','ষোল','সতেরো','আঠারো','উনিশ'];
@@ -330,7 +596,7 @@ function saveInst(id){
     S('settings',{instituteName:d.name,address:d.address,phone:d.phone,session:d.session,logo:d.logo||''});
     localStorage.setItem('m3_currentInst',prev);
   }
-  localStorage.setItem('m3_institutes',JSON.stringify(insts));
+  localStorage.setItem('m3_institutes',JSON.stringify(insts));scheduleCloudSync('institutes');
   closeModal();showPage('institutes');updateInstHeader();
 }
 function delInst(id){
@@ -338,7 +604,7 @@ function delInst(id){
   if(!confirm('এই ইনস্টিটিউট এবং এর সব ডাটা মুছে যাবে। নিশ্চিত?'))return;
   let insts=JSON.parse(localStorage.getItem('m3_institutes')||'[]');
   insts=insts.filter(x=>x.id!==id);
-  localStorage.setItem('m3_institutes',JSON.stringify(insts));
+  localStorage.setItem('m3_institutes',JSON.stringify(insts));scheduleCloudSync('institutes');
   showPage('institutes');
 }
 
@@ -1890,6 +2156,17 @@ function delSubject(id){if(!confirm('মুছবেন?'))return;S('subjects',L
 function rSecurity(c){
   const sett=getSett();
   c.innerHTML=`<h1>🔐 নিরাপত্তা</h1>
+  <div class="card" style="border:2px solid #1565C0;margin-bottom:14px">
+    <h3 style="color:#1565C0;margin-bottom:8px">☁️ ক্লাউড স্ট্যাটাস</h3>
+    <div id="cloudStatusBar" style="font-size:13px;line-height:1.6;margin-bottom:8px"></div>
+    <p style="font-size:13px">বর্তমান PIN: <b>${getSessionPin()||'-'}</b></p>
+    <p style="font-size:12px;color:#555;margin:8px 0">একই PIN দিয়ে অন্য ডিভাইসে লগইন করলেই একই ডাটা। আলাদা সেটআপ লাগবে না।</p>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px">
+      <button class="btn btn-teal" onclick="doCloudUpload()">⬆ এখনই ক্লাউডে সেভ</button>
+      <button class="btn btn-blue" onclick="doCloudDownload()">⬇ ক্লাউড থেকে রিফ্রেশ</button>
+    </div>
+    <p id="cloudStatus" style="margin-top:8px;font-size:12.5px;color:#333"></p>
+  </div>
   <div class="card"><h3 style="color:#1B5E20;margin-bottom:10px">প্রতিষ্ঠানের তথ্য / মাদ্রাসা প্রোফাইল</h3>
   <label>মাদ্রাসার নাম</label><input id="s_name" value="${sett.instituteName||''}" style="width:100%;padding:7px;margin:3px 0;border:1px solid #ccc;border-radius:5px">
   <label>ঠিকানা</label><input id="s_addr" value="${sett.address||''}" style="width:100%;padding:7px;margin:3px 0;border:1px solid #ccc;border-radius:5px">
@@ -1928,6 +2205,7 @@ function doRestore(e){const file=e.target.files[0];if(!file)return;const reader=
 reader.onload=ev=>{try{const data=JSON.parse(ev.target.result);Object.keys(data).forEach(k=>{if(k!=='exportDate')S(k,data[k])});alert('রিস্টোর সফল!');showPage('dashboard')}catch(err){alert('ফাইল সঠিক নয়!')}};reader.readAsText(file)}
 function doReset(){if(!confirm('সব ডাটা মুছে যাবে!'))return;if(!confirm('সত্যিই মুছতে চান?'))return;localStorage.clear();location.reload()}
 
+(function(){try{var p=localStorage.getItem('m3_lastPin');var el=document.getElementById('loginPin');if(el&&p&&p.toLowerCase()!=='offline')el.value=p;}catch(e){}})();
 document.addEventListener('keydown',e=>{if(e.key==='Enter'&&!document.getElementById('loginPage').classList.contains('hidden'))doLogin()});
 </script>
 </body>
